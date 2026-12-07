@@ -423,9 +423,14 @@ function (s::ProximalGradientMethodBacktrackingStepsize)(
         if max(distance_gradient, distance_candidate) ≤ r_δ
             if s.strategy === :nonconvex
                 # Nonconvex descent condition
-                if get_cost(mp, p) - get_cost(mp, s.candidate_point) >=
-                        (s.sufficient_decrease / λ) * squared_distance
+                if s.merit === Inf
+                    s.merit = get_cost(mp, p)
+                end
+                cost_q = get_cost(mp, s.candidate_point)
+                if s.merit - cost_q >= (s.sufficient_decrease / λ) * squared_distance
                     s.last_stepsize = λ
+                    # update merit
+                    s.merit = s.monotonicity*cost_q + (1 - s.monotonicity)*s.merit
                     return λ
                 end
             elseif s.strategy === :convex
