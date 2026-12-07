@@ -286,10 +286,12 @@ A functor for backtracking line search in proximal gradient methods.
 * `stop_when_stepsize_less=1e-8`: smallest stepsize when to stop (the first one below this bound is returned)
 * `sufficient_decrease=0.5`: sufficient decrease parameter
 * `contraction_factor=0.5`: step size reduction factor
-* `strategy=:nonconvex`: backtracking strategy, either `:convex` or `:nonconvex`
+* `strategy=:nonconvex`: backtracking strategy, `:convex`, `:nonconvex`, or `:cauchy`
 * `warm_start_factor=1.0`: factor to scale the last stepsize with to obtain the initial guess of the next search, only used by the `:convex` strategy
 * `k_max=0.0`: an upper bound to the sectional curvatures of the manifold; if positive, candidate steps are restricted to a curvature-dependent radius (applies to both strategies)
 * `δ=1e-2`: parameter for backtracking in case `k_max > 0`
+* `monotonicity=1.0`: parameter for nonmonotone globalization with averaging merit (monotone descent with `monotonicity=1`)
+* `merit=Inf`
 """
 mutable struct ProximalGradientMethodBacktrackingStepsize{P, T} <: Stepsize
     initial_stepsize::T
@@ -303,6 +305,8 @@ mutable struct ProximalGradientMethodBacktrackingStepsize{P, T} <: Stepsize
     warm_start_factor::T
     k_max::T
     δ::T
+    monotonicity::T
+    merit::T
 
     function ProximalGradientMethodBacktrackingStepsize(
             M::AbstractManifold;
@@ -310,6 +314,8 @@ mutable struct ProximalGradientMethodBacktrackingStepsize{P, T} <: Stepsize
             strategy::Symbol = :nonconvex, stop_when_stepsize_less::Real = 1.0e-8, warm_start_factor::Real = 1.0,
             k_max::Real = 0.0,
             δ::Real = 1.0e-2,
+            monotonicity::Real = 1.0,
+            merit::Real = Inf,
         )
         T = promote_type(
             typeof(initial_stepsize), typeof(sufficient_decrease), typeof(contraction_factor),
@@ -321,8 +327,8 @@ mutable struct ProximalGradientMethodBacktrackingStepsize{P, T} <: Stepsize
             throw(DomainError(contraction_factor, "contraction_factor must be in (0, 1)"))
         initial_stepsize > 0 ||
             throw(DomainError(initial_stepsize, "initial_stepsize must be positive"))
-        strategy in [:convex, :nonconvex] ||
-            throw(DomainError(strategy, "strategy must be either :convex or :nonconvex"))
+        strategy in [:convex, :nonconvex, :cauchy] ||
+            throw(DomainError(strategy, "strategy must be :convex, :nonconvex, or :cauchy"))
         stop_when_stepsize_less > 0 || throw(
             DomainError(
                 stop_when_stepsize_less, "stop_when_stepsize_less must be positive"
@@ -333,12 +339,15 @@ mutable struct ProximalGradientMethodBacktrackingStepsize{P, T} <: Stepsize
 
         (k_max > 0 && δ ≤ 0) &&
             throw(DomainError(δ, "the tolerance parameter δ must be positive if k_max > 0"))
+        
+        0 < monotonicity <= 1 || 
+            throw(DomainError(monotonicity, "monotonicity must be in (0, 1]"))
 
         p = maybe_wrap_variable(rand(M))
         return new{typeof(p), T}(
             convert(T, initial_stepsize), convert(T, sufficient_decrease), convert(T, contraction_factor),
             strategy, p, copy(M, p), convert(T, initial_stepsize), convert(T, stop_when_stepsize_less),
-            convert(T, warm_start_factor), convert(T, k_max), convert(T, δ)
+            convert(T, warm_start_factor), convert(T, k_max), convert(T, δ), convert(T, monotonicity), convert(T, merit)
         )
     end
 end
@@ -382,6 +391,8 @@ function (s::ProximalGradientMethodBacktrackingStepsize)(
     # For the nonconvex case, reset to initial stepsize
     λ = if s.strategy === :convex && k > 1 && s.last_stepsize > s.stop_when_stepsize_less
         min(s.initial_stepsize, s.warm_start_factor * s.last_stepsize)
+    elseif s.strategy === :cauchy
+        s.initial_stepsize # TODO how to pass, e.g., Barzilai-Borwein stepsize?
     else
         s.initial_stepsize
     end
@@ -429,6 +440,75 @@ function (s::ProximalGradientMethodBacktrackingStepsize)(
                     s.last_stepsize = λ
                     return λ
                 end
+            end
+        end
+        if s.strategy === :cauchy
+            cauchy_verbose = false
+            CAUCHY_THETA = s.δ # TODO different parameter?
+            cost_p = get_cost(mp, p) # TODO get from PGM state
+            cost_smooth_p = get_cost_smooth(M, objective, p) # TODO get from PGM state
+            
+            # initialize merit, if needed
+            if s.merit === Inf
+                s.merit = cost_p # TODO add nonmonotonicity: merit >= cost_p, and get merit from state
+            end
+            # evaluate candidate point
+            cost_q = get_cost(mp, s.candidate_point)
+            cost_smooth_q = get_cost_smooth(M, objective, s.candidate_point)
+            cost_nonsmooth_q = cost_q - cost_smooth_q # TODO get directly from _pgm_proximal_step!
+            log_b_q = inverse_retract(M, s.gradient_point, s.candidate_point, st.inverse_retraction_method)
+            distance_b_q = norm(M, p, log_b_q)
+
+            # consistency of mprox wrt previous point
+            mprox_q = cost_smooth_p + (distance_b_q^2 - distance_gradient^2) / (2*λ) + cost_nonsmooth_q
+            if cauchy_verbose
+                println("mprox   = $(mprox_q)")
+                println("cost_p  = $(cost_p)")
+            end
+            if mprox_q <= cost_p
+                # model compatibility, replacing check based on curvature radius
+                ell_p_q = cost_smooth_p + real(inner(M, p, X, log_p_q))
+                mquad_q = ell_p_q + distance_candidate^2 / (2*λ) + cost_nonsmooth_q
+                Dmquad = s.merit - mquad_q
+                Dmprox = cost_p - mprox_q
+                if cauchy_verbose
+                    println("ell_p_q = $(ell_p_q)")
+                    println("mquad   = $(mquad_q)")
+                    println("Dmquad  = $(Dmquad)")
+                    println("Dmprox  = $(Dmprox)")
+                    println("lhs-rhs = $(Dmquad - CAUCHY_THETA*Dmprox)")
+                end
+                if Dmquad >= CAUCHY_THETA*Dmprox
+                    # Cauchy descent condition
+                    ds = cost_p - ell_p_q - cost_nonsmooth_q
+                    if cauchy_verbose
+                        println("models are compatible")
+                        println("pred    = $(ds)")
+                        println("lhs-rhs = $(s.merit - cost_q - s.sufficient_decrease * ds)")
+                    end
+                    if ds < 0
+                        @error "negative predicted decrease"
+                    elseif  ds == 0
+                        @error "zero predicted decrease"
+                    end
+                    if s.merit >= cost_q + s.sufficient_decrease * ds
+                        if cauchy_verbose
+                            println("step yields sufficient decrease")
+                            println("lambda = $(λ)")
+                        end
+                        s.last_stepsize = λ
+                        # update merit
+                        s.merit = s.monotonicity*cost_q + (1 - s.monotonicity)*s.merit
+                        return λ
+                    #else
+                    #    @warn "insufficient decrease, going to backtrack"
+                    end
+                #else
+                #    @warn "insufficient model compatibility, going to backtrack"
+                end
+            else
+                @warn "mprox worse than previous cost, step inconsistent with previous point, going to backtrack"
+                println("mprox   = $(mprox_q)  vs  cost_p  = $(cost_p)")
             end
         end
 
